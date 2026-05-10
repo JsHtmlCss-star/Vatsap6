@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Vatsap WebRTC Fix</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: sans-serif; background: #e5ddd5; overflow: hidden; }
+        #app { max-width: 500px; margin: auto; height: 100vh; display: flex; flex-direction: column; background: #fff; position: relative; }
+        header { background: #075e54; color: white; padding: 12px; display: flex; justify-content: space-between; align-items: center; }
+        
+        /* Video Paneli */
+        #video-container { 
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
+            background: #000; display: none; flex-direction: column; z-index: 200; 
+        }
+        #remoteVideo { width: 100%; height: 100%; object-fit: cover; }
+        #localVideo { 
+            width: 30%; height: 20%; border: 2px solid #fff; position: absolute; 
+            top: 20px; right: 20px; border-radius: 8px; object-fit: cover; z-index: 210; 
+        }
+        .controls { position: absolute; bottom: 30px; width: 100%; display: flex; justify-content: center; z-index: 220; }
+        .hangup { background: #ff3b30; color: white; border: none; padding: 15px 30px; border-radius: 30px; cursor: pointer; font-weight: bold; }
+
+        #msg-area { flex: 1; overflow-y: auto; padding: 15px; background: #efe7dd; display: flex; flex-direction: column; gap: 8px; }
+        .msg { padding: 10px; border-radius: 8px; max-width: 80%; font-size: 14px; }
+        .sent { align-self: flex-end; background: #dcf8c6; }
+        .received { align-self: flex-start; background: #fff; }
+        .input-bar { padding: 10px; background: #f0f0f0; display: flex; gap: 10px; }
+        input { flex: 1; padding: 10px; border-radius: 20px; border: none; outline: none; }
+    </style>
+</head>
+<body>
+
+<div id="app">
+    <div id="auth-screen" style="padding: 100px 20px; text-align: center;">
+        <button onclick="login()" style="padding:15px; background:#128c7e; color:white; border:none; border-radius:10px; width:100%">Giriş</button>
+    </div>
+
+    <div id="chat-screen" style="display:none; flex-direction: column; height: 100%;">
+        <header>
+            <div id="h-name">Vatsap</div>
+            <div style="cursor:pointer; font-size: 20px;" onclick="startCall()">📞</div>
+        </header>
+
+        <div style="padding: 5px; background: #eee; display: flex; gap: 5px;">
+            <input type="text" id="f-code" placeholder="Dost kodu">
+            <button onclick="connect()" style="background:#128c7e; color:white; border:none; padding:5px 10px; border-radius:5px;">Bağlan</button>
+        </div>
+
+        <div id="msg-area"></div>
+
+        <div class="input-bar">
+            <input type="text" id="m-input" placeholder="Mesaj...">
+            <button onclick="sendMsg()" style="background:none; border:none; font-size:20px; cursor:pointer">➤</button>
+        </div>
+    </div>
+
+    <div id="video-container">
+        <video id="localVideo" autoplay playsinline muted></video>
+        <video id="remoteVideo" autoplay playsinline></video>
+        <div class="controls">
+            <button class="hangup" onclick="hangUp()">Zəngi Bitir</button>
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+    import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+    import { getDatabase, ref, set, push, onValue, get, remove, onChildAdded } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-database.js";
+
+    const firebaseConfig = {
+        apiKey: "AIzaSyCgzvEi_a1v0SjdltQwHpN4rmyNk_1CivE",
+        authDomain: "vatsap-8e132.firebaseapp.com",
+        databaseURL: "https://vatsap-8e132-default-rtdb.firebaseio.com",
+        projectId: "vatsap-8e132",
+        appId: "1:468284893218:web:dd0494a3ea9877d110827b"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth();
+    const db = getDatabase(app);
+    const provider = new GoogleAuthProvider();
+
+    let user, myCode, chatId, pc, localStream;
+    const servers = { iceServers: [{ urls: ['stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] }] };
+
+    window.login = () => signInWithPopup(auth, provider);
+
+    onAuthStateChanged(auth, async (u) => {
+        if (u) {
+            user = u;
+            myCode = user.uid.substring(0, 6);
+            document.getElementById('auth-screen').style.display = 'none';
+            document.getElementById('chat-screen').style.display = 'flex';
+            document.getElementById('h-name').innerText = user.displayName + " (" + myCode + ")";
+            await set(ref(db, 'users/' + myCode), { n: user.displayName });
+
+            // Gələn zəngi tutmaq
+            onValue(ref(db, `calls/${myCode}/offer`), async (snap) => {
+                if (snap.exists() && !pc) {
+                    if (confirm("Zəng gəlir! Qəbul edilsin?")) {
+                        await answerCall(snap.val());
+                    }
+                }
+            });
+        }
+    });
+
+    window.connect = async () => {
+        const code = document.getElementById('f-code').value.trim();
+        const res = await get(ref(db, 'users/' + code));
+        if (res.exists()) {
+            chatId = [myCode, code].sort().join("_");
+            onValue(ref(db, 'chats/' + chatId), (s) => {
+                const area = document.getElementById('msg-area'); area.innerHTML = "";
+                s.forEach(c => { area.innerHTML += `<div class="msg ${c.val().s === user.uid ? 'sent' : 'received'}"><b>${c.val().n}:</b><br>${c.val().m}</div>`; });
+                area.scrollTop = area.scrollHeight;
+            });
+        }
+    };
+
+    async function initWebRTC() {
+        pc = new RTCPeerConnection(servers);
+        localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        document.getElementById('localVideo').srcObject = localStream;
+        localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+        pc.ontrack = (event) => {
+            document.getElementById('remoteVideo').srcObject = event.streams[0];
+        };
+
+        document.getElementById('video-container').style.display = 'flex';
+    }
+
+    // Zəngi Başlatmaq
+    window.startCall = async () => {
+        const friendCode = document.getElementById('f-code').value.trim();
+        if(!friendCode) return alert("Dost kodu yazın!");
+
+        await initWebRTC();
+
+        // ICE Candidates göndər
+        pc.onicecandidate = (e) => {
+            if (e.candidate) push(ref(db, `calls/${friendCode}/ice`), e.candidate.toJSON());
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await set(ref(db, `calls/${friendCode}/offer`), { sdp: offer.sdp, type: offer.type });
+
+        // Cavabı gözlə
+        onValue(ref(db, `calls/${myCode}/answer`), async (snap) => {
+            if (snap.exists() && pc.signalingState !== "stable") {
+                await pc.setRemoteDescription(new RTCSessionDescription(snap.val()));
+            }
+        });
+
+        // ICE Candidates qəbul et
+        onChildAdded(ref(db, `calls/${myCode}/ice`), async (snap) => {
+            if (snap.exists()) await pc.addIceCandidate(new RTCIceCandidate(snap.val()));
+        });
+    };
+
+    // Zəngə Cavab Vermək
+    async function answerCall(offer) {
+        await initWebRTC();
+        const friendCode = document.getElementById('f-code').value.trim();
+
+        pc.onicecandidate = (e) => {
+            if (e.candidate) push(ref(db, `calls/${friendCode}/ice`), e.candidate.toJSON());
+        };
+
+        await pc.setRemoteDescription(new RTCSessionDescription(offer));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await set(ref(db, `calls/${friendCode}/answer`), { sdp: answer.sdp, type: answer.type });
+
+        onChildAdded(ref(db, `calls/${myCode}/ice`), async (snap) => {
+            if (snap.exists()) await pc.addIceCandidate(new RTCIceCandidate(snap.val()));
+        });
+    }
+
+    window.hangUp = () => {
+        const friendCode = document.getElementById('f-code').value.trim();
+        remove(ref(db, `calls/${friendCode}`));
+        remove(ref(db, `calls/${myCode}`));
+        location.reload();
+    };
+
+    window.sendMsg = () => {
+        const m = document.getElementById('m-input').value;
+        if(m && chatId) push(ref(db, 'chats/' + chatId), { s: user.uid, n: user.displayName, m: m });
+        document.getElementById('m-input').value = "";
+    };
+</script>
+</body>
+  </html>
+
